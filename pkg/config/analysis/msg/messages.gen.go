@@ -287,6 +287,10 @@ var (
 	// NoDefaultRevision defines a diag.MessageType for message "NoDefaultRevision".
 	// Description: No sidecar injector serves the default revision, so there is no default revision or default revision tag.
 	NoDefaultRevision = diag.NewMessageType(diag.Warning, "IST0179", "No default revision or default revision tag was found. Namespaces labeled istio-injection=enabled get no sidecar injection, and resources without an istio.io/rev label are not owned by a defined revision. Set one with `istioctl tag set default --revision <revision>`.")
+
+	// UnsupportedDestinationRuleWorkloadSelector defines a diag.MessageType for message "UnsupportedDestinationRuleWorkloadSelector".
+	// Description: DestinationRule workload selectors are unsupported for sidecar traffic routed through a waypoint.
+	UnsupportedDestinationRuleWorkloadSelector = diag.NewMessageType(diag.Warning, "IST0180", "DestinationRule %q uses a workload selector and targets service %q which uses a waypoint. When sidecar waypoint routing is enabled, this rule is ignored for traffic routed through the waypoint. Use a selectorless DestinationRule for waypoint-owned backend policy, or disable waypoint routing for this service.")
 )
 
 // All returns a list of all known message types.
@@ -362,6 +366,7 @@ func All() []*diag.MessageType {
 		ConflictingServiceEntryProtocol,
 		EnvoyFilterMayClearRouteCache,
 		NoDefaultRevision,
+		UnsupportedDestinationRuleWorkloadSelector,
 	}
 }
 
@@ -1050,5 +1055,15 @@ func NewNoDefaultRevision(r *resource.Instance) diag.Message {
 	return diag.NewMessage(
 		NoDefaultRevision,
 		r,
+	)
+}
+
+// NewUnsupportedDestinationRuleWorkloadSelector returns a new diag.Message based on UnsupportedDestinationRuleWorkloadSelector.
+func NewUnsupportedDestinationRuleWorkloadSelector(r *resource.Instance, destinationRule string, service string) diag.Message {
+	return diag.NewMessage(
+		UnsupportedDestinationRuleWorkloadSelector,
+		r,
+		destinationRule,
+		service,
 	)
 }

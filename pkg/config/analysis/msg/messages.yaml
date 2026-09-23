@@ -751,3 +751,14 @@ messages:
     level: Warning
     description: "No sidecar injector serves the default revision, so there is no default revision or default revision tag."
     template: "No default revision or default revision tag was found. Namespaces labeled istio-injection=enabled get no sidecar injection, and resources without an istio.io/rev label are not owned by a defined revision. Set one with `istioctl tag set default --revision <revision>`."
+
+  - name: "UnsupportedDestinationRuleWorkloadSelector"
+    code: IST0180
+    level: Warning
+    description: "DestinationRule workload selectors are unsupported for sidecar traffic routed through a waypoint."
+    template: "DestinationRule %q uses a workload selector and targets service %q which uses a waypoint. When sidecar waypoint routing is enabled, this rule is ignored for traffic routed through the waypoint. Use a selectorless DestinationRule for waypoint-owned backend policy, or disable waypoint routing for this service."
+    args:
+    - name: destinationRule
+      type: string
+    - name: service
+      type: string
