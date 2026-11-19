@@ -289,6 +289,8 @@ github.com/huandu/xstrings v1.5.0/go.mod h1:y5/lhBue+AyNmUVz9RLU9xbLR0o4KIIExikq
 github.com/ianlancetaylor/demangle v0.0.0-20230524184225-eabc099b10ab/go.mod h1:gx7rwoVhcfuVKG5uya9Hs3Sxj7EIvldVofAWIUtGouw=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
+github.com/johananl/api v0.0.0-20261225160850-9367b03c9f20 h1:lqMNRgiq93YQNIYK68om5q/sujtsbsUVoDSLgywATzI=
+github.com/johananl/api v0.0.0-20261225160850-9367b03c9f20/go.mod h1:+brQWcBHoROuyA6fv8rbgg8Kfn0RCGuqoY0duCMuSLA=
 github.com/josharian/intern v1.0.0/go.mod h1:5DoeVV0s6jJacbCEi61lwdGj/aVlrQvzHFFd8Hwg//Y=
 github.com/jpillora/backoff v1.0.0 h1:uvFg412JmmHBHw7iwprIxkPMI+sGQ4kzOWsMeHnm2EA=
 github.com/jpillora/backoff v1.0.0/go.mod h1:J/6gKK9jxlEcS3zixgDgUAsiuZ7yrSoa/FX5e0EB2j4=
@@ -610,6 +612,8 @@ istio.io/api v1.32.0-alpha.0.0.20261229062507-2bedb8de1b44 h1:0g7mkl1x01fyKXqnBt
 istio.io/api v1.32.0-alpha.0.0.20261229062507-2bedb8de1b44/go.mod h1:+brQWcBHoROuyA6fv8rbgg8Kfn0RCGuqoY0duCMuSLA=
 istio.io/client-go v1.32.0-alpha.0.0.20261229063108-b148238101e4 h1:bEz00n4qwwiQYchOD0eaOQ5z1XbTSFwpDLlzPJPewug=
 istio.io/client-go v1.32.0-alpha.0.0.20261229063108-b148238101e4/go.mod h1:t3eYwTqlLlVY5dHjjpuTYMazv/Y7c+eGu43FjcXnGLU=
+istio.io/client-go v1.32.0-alpha.0.0.20261222111310-2609b4a61399 h1:vks/yrQSimWoPwkh/HJBuhT/7+uBu5LNn1LkOmOgs8I=
+istio.io/client-go v1.32.0-alpha.0.0.20261222111310-2609b4a61399/go.mod h1:2CzRPHSeOuW3si4/p7Or0nFa8nRvsn06758sg6KPxKM=
 k8s.io/api v0.37.2 h1:PnxqnUFy93jr2GcpWDkKOm8wfy25kT9wa572MuQS8oc=
 k8s.io/api v0.37.2/go.mod h1:+NVRLft99kx+Jg9v34GmHw867Dapim89TSyCsn2hK+M=
 k8s.io/apiextensions-apiserver v0.37.2 h1:myaUiAlm1NRLYdpAvWYTqdgeiCepFupJiRFVVueMUYw=
