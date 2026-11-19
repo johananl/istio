@@ -239,3 +239,7 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
+
+// Temporary dev workaround: Use dev version of istio/api. If we accept this feature we should
+// merge the changes in istio/api first, then update the Go dependency and remove this workaround.
+replace istio.io/api => github.com/johananl/api v0.0.0-20261117152748-f58762edc597
