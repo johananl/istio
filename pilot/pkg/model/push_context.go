@@ -3067,6 +3067,18 @@ func (ps *PushContext) WaypointForService(key string) *ServiceWaypointInfo {
 	return ps.ambientIndex.WaypointForService(key)
 }
 
+// SidecarServiceWaypoint returns the waypoint association when a sidecar should route to a service
+// through a waypoint.
+func (ps *PushContext) SidecarServiceWaypoint(proxy *Proxy, service *Service) *ServiceWaypointInfo {
+	if !features.EnableSidecarWaypointRouting ||
+		proxy.Type != SidecarProxy ||
+		!service.HasAddressOrAssigned(proxy.Metadata.ClusterID) {
+		return nil
+	}
+
+	return ps.WaypointForService(service.Attributes.Namespace + "/" + string(service.Hostname))
+}
+
 // ServiceInfo returns the ambient info about the given service, if present.
 // Key identifiies the service and expected to be in the form of 'namespace/hostname'.
 func (ps *PushContext) ServiceInfo(key string) *ServiceInfo {

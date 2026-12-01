@@ -167,8 +167,8 @@ func edsNeedsPush(req *model.PushRequest, proxy *model.Proxy) bool {
 	if gatewayBackendClientCredentialChanged(req, proxy) {
 		return true
 	}
-	// CDS needs to be pushed for waypoint proxies on kind.Address changes, so we need to push EDS as well.
-	if proxy.Type == model.Waypoint && waypointNeedsPush(req, proxy) {
+	// Waypoint attachment changes can affect EDS.
+	if waypointNeedsPush(req, proxy) {
 		return true
 	}
 	for config := range req.ConfigsUpdated {
@@ -210,6 +210,14 @@ func (eds *EdsGenerator) GenerateDeltas(proxy *model.Proxy, req *model.PushReque
 
 func canSendPartialFullPushes(req *model.PushRequest, proxy *model.Proxy) bool {
 	if req.Forced || gatewayBackendClientCredentialChanged(req, proxy) {
+		return false
+	}
+	// A destination service can use endpoints owned by its waypoint service instead of its own.
+	// The endpoint update is keyed by the waypoint hostname, while the sidecar's outbound EDS
+	// cluster for the destination service is keyed by the destination hostname.
+	if proxy.Type == model.SidecarProxy && features.EnableSidecarWaypointRouting &&
+		(model.HasConfigsOfKind(req.ConfigsUpdated, kind.Endpoints) ||
+			model.HasConfigsOfKind(req.ConfigsUpdated, kind.ServiceEntry)) {
 		return false
 	}
 

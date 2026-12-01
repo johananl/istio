@@ -364,6 +364,12 @@ func (b *EndpointBuilder) Cacheable() bool {
 	if b.service == nil {
 		return false
 	}
+	// Waypoint selection and waypoint endpoints are not represented in the cache dependencies.
+	// TODO: Include waypoint selection and endpoint dependencies in cache invalidation to safely
+	// cache EDS for waypoint-routed sidecars.
+	if b.nodeType == model.SidecarProxy && features.EnableSidecarWaypointRouting {
+		return false
+	}
 	// The cache key includes the port through the cluster name but doesn't reflect the service's
 	// port list after SidecarScope trimming. Skip caching empty results for missing ports so
 	// proxies that see the full service can still get endpoints for those ports.
@@ -476,15 +482,18 @@ func (b *EndpointBuilder) BuildClusterLoadAssignment(endpointIndex *model.Endpoi
 		return buildEmptyClusterLoadAssignment(b.clusterName)
 	}
 
-	// features.EnableIngressWaypointRouting only makes sense for ingress gateways and for E/W gateways
-	// we don't want this behavior, so additionally check that we are not generating endpoints for the
-	// E/W gateway.
-	if features.EnableIngressWaypointRouting && !isEastWestGateway(b.proxy) {
+	if b.waypointRoutingEnabled() &&
+		(b.nodeType != model.SidecarProxy || b.dir == model.TrafficDirectionOutboundWaypoint) {
 		if waypointEps, f := b.findServiceWaypoint(endpointIndex); f {
 			// endpoints are from waypoint service but the envoy endpoint is different envoy cluster
 			locLbEps := b.generate(waypointEps, true)
 			return b.createClusterLoadAssignment(locLbEps)
 		}
+	}
+
+	// A waypoint cluster must never fall back to direct backend endpoints.
+	if b.dir == model.TrafficDirectionOutboundWaypoint {
+		return buildEmptyClusterLoadAssignment(b.clusterName)
 	}
 
 	svcEps := b.snapshotShards(endpointIndex)
@@ -1080,26 +1089,45 @@ func getSubSetLabels(dr *v1alpha3.DestinationRule, subsetName string) labels.Ins
 	return nil
 }
 
+// waypointRoutingEnabled reports whether waypoint routing is enabled for the proxy type.
+// Sidecars and ingress gateways are controlled by separate feature flags, while east-west gateways
+// are excluded.
+func (b *EndpointBuilder) waypointRoutingEnabled() bool {
+	if isEastWestGateway(b.proxy) {
+		return false
+	}
+	if b.nodeType == model.SidecarProxy {
+		return features.EnableSidecarWaypointRouting
+	}
+
+	return features.EnableIngressWaypointRouting
+}
+
 // For services that have a waypoint, we want to send to the waypoints rather than the service endpoints.
 // Lookup the service, find its waypoint, then find the waypoint's endpoints.
 func (b *EndpointBuilder) findServiceWaypoint(endpointIndex *model.EndpointIndex) ([]*model.IstioEndpoint, bool) {
-	// Currently we only support routers (gateways)
-	if b.nodeType != model.Router && !isEastWestGateway(b.proxy) {
-		// Currently only ingress and e/w gateway will call waypoints
-		return nil, false
-	}
-	if !b.service.HasAddressOrAssigned(b.proxy.Metadata.ClusterID) {
-		// No VIP, so skip this. Currently, waypoints can only accept VIP traffic
-		return nil, false
+	var wp *model.ServiceWaypointInfo
+
+	// Currently we only support routers (gateways) and feature-flag-enabled sidecars.
+	if b.nodeType == model.SidecarProxy {
+		wp = b.push.SidecarServiceWaypoint(b.proxy, b.service)
+	} else {
+		if b.nodeType != model.Router && !isEastWestGateway(b.proxy) {
+			return nil, false
+		}
+		if !b.service.HasAddressOrAssigned(b.proxy.Metadata.ClusterID) {
+			// No VIP, so skip this. Currently, waypoints can only accept VIP traffic
+			return nil, false
+		}
+		wp = b.push.WaypointForService(b.service.Attributes.Namespace + "/" + string(b.hostname))
 	}
 
-	wp := b.push.WaypointForService(b.service.Attributes.Namespace + "/" + string(b.hostname))
 	if wp == nil {
 		// Service isn't captured by a waypoint
 		return nil, false
 	}
 	// They need to explicitly opt-in on the service to send from ingress -> waypoint
-	if !wp.IngressUseWaypoint && !isEastWestGateway(b.proxy) {
+	if !wp.IngressUseWaypoint && b.nodeType != model.SidecarProxy && !isEastWestGateway(b.proxy) {
 		return nil, false
 	}
 	// Weighted waypoints override the single primary waypoint for gateway endpoint generation.

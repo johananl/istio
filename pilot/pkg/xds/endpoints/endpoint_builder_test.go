@@ -869,3 +869,70 @@ func TestBuildClusterLoadAssignment_InferenceServicePortFiltering(t *testing.T) 
 		})
 	}
 }
+
+func TestWaypointRoutingEnabled(t *testing.T) {
+	tests := []struct {
+		name           string
+		nodeType       model.NodeType
+		ingressEnabled bool
+		sidecarEnabled bool
+		want           bool
+	}{
+		{
+			name:           "sidecar flag enables sidecar routing",
+			nodeType:       model.SidecarProxy,
+			sidecarEnabled: true,
+			want:           true,
+		},
+		{
+			name:           "ingress flag does not enable sidecar routing",
+			nodeType:       model.SidecarProxy,
+			ingressEnabled: true,
+		},
+		{
+			name:           "ingress flag enables router routing",
+			nodeType:       model.Router,
+			ingressEnabled: true,
+			want:           true,
+		},
+		{
+			name:           "sidecar flag does not enable router routing",
+			nodeType:       model.Router,
+			sidecarEnabled: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			test.SetForTest(t, &features.EnableIngressWaypointRouting, tt.ingressEnabled)
+			test.SetForTest(t, &features.EnableSidecarWaypointRouting, tt.sidecarEnabled)
+			b := &EndpointBuilder{
+				nodeType: tt.nodeType,
+				proxy:    &model.Proxy{Type: tt.nodeType, Metadata: &model.NodeMetadata{}},
+			}
+
+			if got := b.waypointRoutingEnabled(); got != tt.want {
+				t.Fatalf("waypointRoutingEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCacheableWithSidecarWaypointRouting(t *testing.T) {
+	b := &EndpointBuilder{
+		service: &model.Service{Ports: model.PortList{
+			{Name: "http", Port: 80, Protocol: protocol.HTTP},
+		}},
+		port:     80,
+		nodeType: model.SidecarProxy,
+	}
+
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+	if b.Cacheable() {
+		t.Fatal("sidecar waypoint EDS must not be cached without waypoint dependencies")
+	}
+
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, false)
+	if !b.Cacheable() {
+		t.Fatal("ordinary sidecar EDS should remain cacheable")
+	}
+}

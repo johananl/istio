@@ -537,6 +537,33 @@ func (configgen *ConfigGeneratorImpl) buildOutboundClusters(cb *ClusterBuilder, 
 			continue
 		}
 
+		if cb.req.Push.SidecarServiceWaypoint(proxy, service) != nil {
+			for _, port := range service.Ports {
+				if port.Protocol == protocol.UDP {
+					continue
+				}
+
+				waypointPort := *port
+				waypointPort.Protocol = protocol.TCP
+
+				clusterName := model.BuildSubsetKey(
+					model.TrafficDirectionOutboundWaypoint, "", service.Hostname, port.Port,
+				)
+				waypointCluster := cb.buildCluster(
+					clusterName, cluster.Cluster_EDS, nil, model.TrafficDirectionOutbound,
+					&waypointPort, service, nil, "",
+				)
+				cb.applyDestinationRule(
+					waypointCluster, DefaultClusterMode, service, &waypointPort,
+					nil, nil, nil, true,
+				)
+
+				if patched := cp.patch(nil, waypointCluster.build()); patched != nil {
+					resources = append(resources, patched)
+				}
+			}
+		}
+
 		// DYNAMIC_DNS: Use Dynamic Forward Proxy for wildcard hostnames
 		if service.Hostname.IsWildCarded() && service.Resolution == model.DynamicDNS {
 			for _, port := range service.Ports {
@@ -554,7 +581,7 @@ func (configgen *ConfigGeneratorImpl) buildOutboundClusters(cb *ClusterBuilder, 
 
 				// Apply DestinationRule settings
 				destRule := proxy.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, proxy, service.Hostname)
-				subsetClusters := cb.applyDestinationRule(dfpCluster, DefaultClusterMode, service, port, nil, destRule.GetRule(), nil)
+				subsetClusters := cb.applyDestinationRule(dfpCluster, DefaultClusterMode, service, port, nil, destRule.GetRule(), nil, false)
 
 				if patched := cp.patch([]host.Name{service.Hostname}, dfpCluster.build()); patched != nil {
 					resources = append(resources, patched)
@@ -641,7 +668,7 @@ func (configgen *ConfigGeneratorImpl) buildOutboundClusters(cb *ClusterBuilder, 
 			}
 
 			subsetClusters := cb.applyDestinationRule(defaultCluster, DefaultClusterMode, service, port,
-				clusterKey.endpointBuilder, clusterKey.destinationRule.GetRule(), clusterKey.serviceAccounts)
+				clusterKey.endpointBuilder, clusterKey.destinationRule.GetRule(), clusterKey.serviceAccounts, false)
 
 			if service.UseInferenceSemantics() && proxy.Type == model.Router {
 				cb.applyOverrideHostPolicy(defaultCluster)
@@ -745,7 +772,7 @@ func (configgen *ConfigGeneratorImpl) buildOutboundSniDnatClusters(proxy *model.
 			if defaultCluster == nil {
 				continue
 			}
-			subsetClusters := cb.applyDestinationRule(defaultCluster, SniDnatClusterMode, service, port, endpointBuilder, destRule.GetRule(), nil)
+			subsetClusters := cb.applyDestinationRule(defaultCluster, SniDnatClusterMode, service, port, endpointBuilder, destRule.GetRule(), nil, false)
 			clusters = cp.conditionallyAppend(clusters, nil, defaultCluster.build())
 			clusters = cp.conditionallyAppend(clusters, nil, subsetClusters...)
 		}
@@ -1041,6 +1068,8 @@ type buildClusterOpts struct {
 	gatewayClientCredential string
 	// Set during Gateway TLS composition to disable the implicit CA lookup from CredentialName.
 	credentialNameForClientOnly bool
+	// Indicates the cluster represents a service which should be routed via a waypoint
+	waypointRouted bool
 }
 
 func applyTCPKeepalive(mesh *meshconfig.MeshConfig, c *cluster.Cluster, tcp *networking.ConnectionPoolSettings_TCPSettings) {

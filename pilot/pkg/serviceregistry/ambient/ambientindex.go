@@ -338,7 +338,12 @@ func New(options Options) Index {
 				DNSConnectStrategy: a.DNSConnectStrategy,
 			}
 		},
-		PushXdsAddress(a.XDSUpdater, (*model.ServiceInfo).ResourceName, (*model.ServiceInfo).WaypointRef),
+		PushXdsAddress(
+			a.XDSUpdater,
+			(*model.ServiceInfo).ResourceName,
+			(*model.ServiceInfo).WaypointRef,
+			serviceUpdateKey,
+		),
 	), false)
 
 	NamespacesInfo := krt.NewCollection(Namespaces, func(ctx krt.HandlerContext, i *corev1.Namespace) *model.NamespaceInfo {
@@ -433,7 +438,7 @@ func New(options Options) Index {
 			// Only trigger push if the XDS object changed; the rest is just for computation of others
 			return a.Workload
 		},
-		PushXdsAddress(a.XDSUpdater, (*model.WorkloadInfo).ResourceName, (*model.WorkloadInfo).WaypointRef),
+		PushXdsAddress(a.XDSUpdater, (*model.WorkloadInfo).ResourceName, (*model.WorkloadInfo).WaypointRef, nil),
 	), false)
 
 	if features.EnableIngressWaypointRouting {
@@ -940,10 +945,16 @@ func PushXds[T any](xds model.XDSUpdater, f func(T) model.ConfigKey) func(events
 	}
 }
 
-func PushXdsAddress[T any](xds model.XDSUpdater, f func(T) string, waypointRef func(T) *workloadapi.GatewayAddress) func(events []krt.Event[T]) {
+func PushXdsAddress[T any](
+	xds model.XDSUpdater,
+	f func(T) string,
+	waypointRef func(T) *workloadapi.GatewayAddress,
+	serviceUpdateKey func(T) model.ConfigKey,
+) func(events []krt.Event[T]) {
 	return func(events []krt.Event[T]) {
 		au := sets.New[string]()
 		wu := sets.New[model.WaypointReference]()
+		su := sets.New[model.ConfigKey]()
 		for _, e := range events {
 			// Items() includes the old state on updates and deletes, so detaching from a
 			// waypoint still records that waypoint as updated.
@@ -956,23 +967,51 @@ func PushXdsAddress[T any](xds model.XDSUpdater, f func(T) string, waypointRef f
 					wu.Insert(ref)
 				}
 			}
+			// Sidecar waypoint clusters are service-scoped, so only attachment changes need a
+			// ServiceEntry push.
+			if serviceUpdateKey != nil && features.EnableSidecarWaypointRouting {
+				oldRef, oldAttached := waypointReference(e.Old, waypointRef)
+				newRef, newAttached := waypointReference(e.New, waypointRef)
+				if oldAttached != newAttached || oldRef != newRef {
+					su.Insert(serviceUpdateKey(e.Latest()))
+				}
+			}
 		}
-		if len(au) == 0 {
+		if len(au) == 0 && len(su) == 0 {
 			return
 		}
-		cu := sets.NewWithLength[model.ConfigKey](len(au))
+		cu := sets.NewWithLength[model.ConfigKey](len(au) + len(su))
 		for v := range au {
 			cu.Insert(model.ConfigKey{
 				Kind: kind.Address,
 				Name: v,
 			})
 		}
+		cu.Merge(su)
 		xds.ConfigUpdate(&model.PushRequest{
 			AddressesUpdated: au,
 			ConfigsUpdated:   cu,
 			WaypointsUpdated: wu,
 			Reason:           model.NewReasonStats(model.AmbientUpdate),
 		})
+	}
+}
+
+func waypointReference[T any](
+	item *T,
+	getWaypoint func(T) *workloadapi.GatewayAddress,
+) (model.WaypointReference, bool) {
+	if item == nil {
+		return model.WaypointReference{}, false
+	}
+	return model.WaypointReferenceFromGatewayAddress(getWaypoint(*item))
+}
+
+func serviceUpdateKey(svc *model.ServiceInfo) model.ConfigKey {
+	return model.ConfigKey{
+		Kind:      kind.ServiceEntry,
+		Name:      svc.Service.Hostname,
+		Namespace: svc.Service.Namespace,
 	}
 }
 

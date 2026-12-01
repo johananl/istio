@@ -3433,7 +3433,9 @@ func TestPushXdsAddressWaypointRefs(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := &pushRequestRecorder{}
-			PushXdsAddress(rec, (*model.WorkloadInfo).ResourceName, (*model.WorkloadInfo).WaypointRef)([]krt.Event[*model.WorkloadInfo]{tt.event})
+			PushXdsAddress(rec, (*model.WorkloadInfo).ResourceName, (*model.WorkloadInfo).WaypointRef, nil)(
+				[]krt.Event[*model.WorkloadInfo]{tt.event},
+			)
 			assert.Equal(t, rec.req.WaypointsUpdated, tt.want)
 			assert.Equal(t, rec.req.AddressesUpdated, sets.New("cluster0//Pod/default/a"))
 		})
@@ -3469,8 +3471,78 @@ func TestPushXdsAddressServiceWaypointRefs(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := &pushRequestRecorder{}
-			PushXdsAddress(rec, (*model.ServiceInfo).ResourceName, (*model.ServiceInfo).WaypointRef)([]krt.Event[*model.ServiceInfo]{tt.event})
+			PushXdsAddress(rec, (*model.ServiceInfo).ResourceName, (*model.ServiceInfo).WaypointRef, serviceUpdateKey)([]krt.Event[*model.ServiceInfo]{tt.event})
 			assert.Equal(t, rec.req.WaypointsUpdated, tt.want)
+		})
+	}
+}
+
+func TestPushXdsAddressServiceWaypointChanges(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+	waypoint := &workloadapi.GatewayAddress{
+		Destination: &workloadapi.GatewayAddress_Hostname{
+			Hostname: &workloadapi.NamespacedHostname{
+				Namespace: "default",
+				Hostname:  "waypoint.default.svc.cluster.local",
+			},
+		},
+	}
+	attached := &model.ServiceInfo{Service: &workloadapi.Service{
+		Name:      "server",
+		Namespace: "default",
+		Hostname:  "server.default.svc.cluster.local",
+		Waypoint:  waypoint,
+	}}
+	unattached := &model.ServiceInfo{Service: &workloadapi.Service{
+		Name:      "server",
+		Namespace: "default",
+		Hostname:  "server.default.svc.cluster.local",
+	}}
+	serviceKey := model.ConfigKey{
+		Kind:      kind.ServiceEntry,
+		Name:      "server.default.svc.cluster.local",
+		Namespace: "default",
+	}
+
+	for _, tt := range []struct {
+		name        string
+		event       krt.Event[*model.ServiceInfo]
+		wantService bool
+	}{
+		{
+			name:        "attached",
+			event:       krt.Event[*model.ServiceInfo]{Old: &unattached, New: &attached, Event: controllers.EventUpdate},
+			wantService: true,
+		},
+		{
+			name:        "new service attached",
+			event:       krt.Event[*model.ServiceInfo]{New: &attached, Event: controllers.EventAdd},
+			wantService: true,
+		},
+		{
+			name:        "detached",
+			event:       krt.Event[*model.ServiceInfo]{Old: &attached, New: &unattached, Event: controllers.EventUpdate},
+			wantService: true,
+		},
+		{
+			name:        "deleted service attached",
+			event:       krt.Event[*model.ServiceInfo]{Old: &attached, Event: controllers.EventDelete},
+			wantService: true,
+		},
+		{
+			name:  "unchanged waypoint",
+			event: krt.Event[*model.ServiceInfo]{Old: &attached, New: &attached, Event: controllers.EventUpdate},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := &pushRequestRecorder{}
+			PushXdsAddress(
+				rec,
+				(*model.ServiceInfo).ResourceName,
+				(*model.ServiceInfo).WaypointRef,
+				serviceUpdateKey,
+			)([]krt.Event[*model.ServiceInfo]{tt.event})
+			assert.Equal(t, rec.req.ConfigsUpdated.Contains(serviceKey), tt.wantService)
 		})
 	}
 }

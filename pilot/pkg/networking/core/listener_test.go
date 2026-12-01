@@ -4350,3 +4350,250 @@ func TestApplyDownstreamTLSDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestSidecarWaypointListenerDelegation(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+
+	const (
+		namespace       = "default"
+		serviceHostname = "server.default.svc.cluster.local"
+	)
+
+	tests := []struct {
+		name    string
+		configs []config.Config
+	}{
+		{
+			name: "default route",
+		},
+		{
+			name: "explicit TCP route",
+			configs: []config.Config{{
+				Meta: config.Meta{
+					GroupVersionKind: gvk.VirtualService,
+					Name:             "server",
+					Namespace:        namespace,
+				},
+				Spec: &networking.VirtualService{
+					Hosts: []string{serviceHostname},
+					Tcp: []*networking.TCPRoute{{
+						Route: []*networking.RouteDestination{{
+							Destination: &networking.Destination{
+								Host: serviceHostname,
+								Port: &networking.PortSelector{Number: 80},
+							},
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &model.Service{
+				Hostname:       host.Name(serviceHostname),
+				DefaultAddress: "10.0.0.1",
+				Ports: model.PortList{{
+					Name:     "http",
+					Port:     80,
+					Protocol: protocol.HTTP,
+				}},
+				Attributes: model.ServiceAttributes{
+					Name:      "server",
+					Namespace: namespace,
+				},
+			}
+
+			cg := NewConfigGenTest(t, TestOptions{
+				Services: []*model.Service{service},
+				Configs:  tc.configs,
+			})
+			cg.env.AmbientIndexes = sidecarWaypointAmbientIndex{
+				key: namespace + "/" + serviceHostname,
+				info: model.ServiceWaypointInfo{
+					WaypointHostname: "waypoint.default.svc.cluster.local",
+				},
+			}
+
+			push := model.NewPushContext()
+			push.InitContext(cg.env, nil, nil)
+			cg.env.SetPushContext(push)
+
+			proxy := cg.SetupProxy(&model.Proxy{
+				Type:            model.SidecarProxy,
+				ConfigNamespace: namespace,
+			})
+
+			lis := xdstest.ExtractListener("10.0.0.1_80", cg.Listeners(proxy))
+			if lis == nil {
+				t.Fatal("service listener not found")
+			}
+
+			if len(lis.FilterChains) != 1 {
+				t.Fatalf("expected 1 filter chain, got %d", len(lis.FilterChains))
+			}
+			chain := lis.FilterChains[0]
+
+			if xdstest.ExtractHTTPConnectionManager(t, chain) != nil {
+				t.Fatal("delegated listener must not perform HTTP processing")
+			}
+
+			tcpProxy := xdstest.ExtractTCPProxy(t, chain)
+			if tcpProxy == nil {
+				t.Fatal("delegated listener must contain a TCP proxy")
+			}
+
+			expected := model.BuildSubsetKey(
+				model.TrafficDirectionOutboundWaypoint, "", service.Hostname, 80,
+			)
+			assert.Equal(t, tcpProxy.GetCluster(), expected)
+		})
+	}
+}
+
+type sharedEgressWaypointIndex struct {
+	model.NoopAmbientIndexes
+	services map[string]model.ServiceWaypointInfo
+}
+
+func (s sharedEgressWaypointIndex) WaypointForService(key string) *model.ServiceWaypointInfo {
+	info, found := s.services[key]
+	if !found {
+		return nil
+	}
+	return &info
+}
+
+func TestSidecarWaypointSharedHTTPEgress(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+
+	tests := []struct {
+		name        string
+		protocol    string
+		bind        string
+		captureMode networking.CaptureMode
+	}{
+		{
+			name:        "HTTP",
+			protocol:    "HTTP",
+			bind:        "127.0.0.1",
+			captureMode: networking.CaptureMode_NONE,
+		},
+		{
+			name:        "HTTP proxy",
+			protocol:    "HTTP_PROXY",
+			bind:        "127.0.0.1",
+			captureMode: networking.CaptureMode_NONE,
+		},
+		{
+			name:     "HTTP without bind",
+			protocol: "HTTP",
+		},
+		{
+			name:        "bound catch-all",
+			bind:        "127.0.0.1",
+			captureMode: networking.CaptureMode_NONE,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			egress := &networking.IstioEgressListener{
+				Hosts:       []string{"./*"},
+				Bind:        tc.bind,
+				CaptureMode: tc.captureMode,
+			}
+			if tc.protocol != "" {
+				egress.Port = &networking.SidecarPort{
+					Number:   8080,
+					Name:     "http",
+					Protocol: tc.protocol,
+				}
+			}
+
+			var services []*model.Service
+			index := sharedEgressWaypointIndex{
+				services: map[string]model.ServiceWaypointInfo{},
+			}
+			for i, name := range []string{"a", "b"} {
+				hostname := host.Name(name + ".default.svc.cluster.local")
+				services = append(services, &model.Service{
+					Hostname:       hostname,
+					DefaultAddress: fmt.Sprintf("10.0.0.%d", i+1),
+					Ports: model.PortList{{
+						Name:     "http",
+						Port:     8080,
+						Protocol: protocol.HTTP,
+					}},
+					Attributes: model.ServiceAttributes{Name: name, Namespace: "default"},
+				})
+				index.services["default/"+hostname.String()] = model.ServiceWaypointInfo{
+					WaypointHostname: "waypoint.default.svc.cluster.local",
+				}
+			}
+
+			cg := NewConfigGenTest(t, TestOptions{
+				Services: services,
+				Configs: []config.Config{{
+					Meta: config.Meta{
+						Name:             "shared-egress",
+						Namespace:        "default",
+						GroupVersionKind: gvk.Sidecar,
+					},
+					Spec: &networking.Sidecar{
+						Egress: []*networking.IstioEgressListener{egress},
+					},
+				}},
+			})
+			cg.env.AmbientIndexes = index
+			push := model.NewPushContext()
+			push.InitContext(cg.env, nil, nil)
+			cg.env.SetPushContext(push)
+			proxy := cg.SetupProxy(&model.Proxy{
+				Type:            model.SidecarProxy,
+				ConfigNamespace: "default",
+			})
+
+			bind := tc.bind
+			if bind == "" {
+				bind = wildcardIPv4
+			}
+			listeners := cg.Listeners(proxy)
+			lis := xdstest.ExtractListener(bind+"_8080", listeners)
+			if lis == nil {
+				t.Fatal("shared egress listener not found")
+			}
+			if len(lis.FilterChains) != 1 {
+				t.Fatalf("expected 1 filter chain, got %d", len(lis.FilterChains))
+			}
+			hcm := xdstest.ExtractHTTPConnectionManager(t, lis.FilterChains[0])
+			if hcm == nil {
+				t.Fatal("shared egress listener must retain HTTP host-based routing")
+			}
+
+			destinations := map[string]string{}
+			for _, rc := range cg.RoutesFromListeners(proxy, listeners) {
+				if rc.Name != hcm.GetRds().GetRouteConfigName() {
+					continue
+				}
+				for _, vh := range rc.VirtualHosts {
+					if len(vh.Routes) != 1 {
+						continue
+					}
+					for _, domain := range vh.Domains {
+						destinations[domain] = vh.Routes[0].GetRoute().GetCluster()
+					}
+				}
+			}
+			for _, service := range services {
+				expected := model.BuildSubsetKey(model.TrafficDirectionOutbound, "", service.Hostname, 8080)
+				domain := service.Hostname.String()
+				if tc.protocol == "HTTP_PROXY" {
+					domain += ":8080"
+				}
+				assert.Equal(t, destinations[domain], expected)
+			}
+		})
+	}
+}

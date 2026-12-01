@@ -451,6 +451,7 @@ func (lb *ListenerBuilder) buildSidecarOutboundListeners(node *model.Proxy,
 					bind:    bind,
 					port:    listenPort,
 					service: service,
+					shared:  true,
 				}
 				// Set service specific attributes here.
 				lb.buildSidecarOutboundListener(listenerOpts, listenerMap, virtualServices, actualWildcards)
@@ -502,6 +503,7 @@ func (lb *ListenerBuilder) buildSidecarOutboundListeners(node *model.Proxy,
 						bind:    bind,
 						port:    servicePort,
 						service: service,
+						shared:  bind.Primary() != "",
 					}
 
 					// Support statefulsets/headless services with TCP ports, and empty service address field.
@@ -823,6 +825,21 @@ func buildSidecarOutboundHTTPListenerOpts(
 }
 
 func buildSidecarOutboundTCPListenerOpts(opts outboundListenerOpts, virtualServices []*config.Config) []*filterChainOpts {
+	// Make sure TCP/TLS routes don't break sidecar -> service waypoint delegation.
+	if opts.service != nil && opts.push.SidecarServiceWaypoint(opts.proxy, opts.service) != nil {
+		lb := &ListenerBuilder{node: opts.proxy, push: opts.push}
+
+		return []*filterChainOpts{{
+			destinationCIDRs: opts.cidr,
+			networkFilters: opts.precomputedNetworkFilters.getOrBuild(
+				networkFiltersKey{},
+				func() []*listener.Filter {
+					return buildDefaultRouteNetworkFilters(lb, opts.service, opts.port)
+				},
+			),
+		}}
+	}
+
 	out := make([]*filterChainOpts, 0)
 	var svcConfigs []*config.Config
 	switch {
@@ -862,6 +879,15 @@ func (lb *ListenerBuilder) buildSidecarOutboundListener(listenerOpts outboundLis
 
 	listenerPortProtocol := listenerOpts.port.Protocol
 	listenerProtocol := istionetworking.ModelProtocolToListenerProtocol(listenerOpts.port.Protocol)
+
+	// Treat waypoint-bound traffic as opaque TCP so L7 policy is enforced only by the waypoint.
+	// Shared listeners still need HTTP host-based routing to distinguish services and are
+	// therefore exempted from waypoint delegation.
+	if !listenerOpts.shared && listenerProtocol != istionetworking.ListenerProtocolTCP &&
+		listenerOpts.push.SidecarServiceWaypoint(listenerOpts.proxy, listenerOpts.service) != nil {
+		listenerPortProtocol = protocol.TCP
+		listenerProtocol = istionetworking.ListenerProtocolTCP
+	}
 
 	var listenerMapKey listenerKey
 	switch listenerProtocol {
@@ -1163,6 +1189,10 @@ type outboundListenerOpts struct {
 
 	port    *model.Port
 	service *model.Service
+
+	// shared indicates that the listener uses an egress-level port or bind that can serve multiple
+	// services.
+	shared bool
 
 	// headlessPodCIDR indicates that cidr contains per-pod /32 (or /128) host routes
 	// for a headless service. In this case the CIDR match is already pod-specific, so
