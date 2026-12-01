@@ -369,6 +369,232 @@ func TestHBONEConnectWaitWaypointEndpoints(t *testing.T) {
 	}
 }
 
+// Verify that backend labels allow cluster provisioning independently of attachment, without
+// creating service filter chains or HTTP routes.
+func TestWaypointBackendClusterRetention(t *testing.T) {
+	testCases := []struct {
+		enabled      bool
+		enrolled     bool
+		backendLabel string
+	}{
+		{enabled: true, enrolled: true, backendLabel: "waypoint"},
+		{enabled: true, enrolled: true, backendLabel: ""},
+		{enabled: true, enrolled: false, backendLabel: "waypoint"},
+		{enabled: true, enrolled: false, backendLabel: ""},
+		{enabled: false, enrolled: true, backendLabel: "waypoint"},
+		{enabled: false, enrolled: true, backendLabel: ""},
+		{enabled: false, enrolled: false, backendLabel: "waypoint"},
+		{enabled: false, enrolled: false, backendLabel: ""},
+		{enabled: true, enrolled: true, backendLabel: "other-waypoint"},
+		{enabled: true, enrolled: false, backendLabel: "other-waypoint"},
+	}
+
+	otherGateway := `apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: other-waypoint
+  namespace: default
+spec:
+  gatewayClassName: waypoint
+  listeners:
+    - name: mesh
+      port: 15008
+      protocol: HBONE
+status:
+  addresses:
+  - type: Hostname
+    value: other-waypoint.default.svc.cluster.local
+`
+
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("enabled=%t/enrolled=%t/backendLabel=%q", tc.enabled, tc.enrolled, tc.backendLabel), func(t *testing.T) {
+			test.SetForTest(t, &features.EnableSidecarWaypointRouting, tc.enabled)
+
+			serviceEntry := appServiceEntry
+			if !tc.enrolled {
+				serviceEntry = strings.Replace(
+					serviceEntry,
+					"    istio.io/use-waypoint: waypoint",
+					"",
+					1,
+				)
+			}
+
+			if tc.backendLabel != "" {
+				serviceEntry = strings.Replace(
+					serviceEntry,
+					"  labels:\n",
+					"  labels:\n    istio.io/waypoint-backend: "+tc.backendLabel+"\n",
+					1,
+				)
+			}
+
+			d, proxy := setupWaypointTest(t, waypointGateway, otherGateway, waypointSvc,
+				waypointInstance, serviceEntry, appWorkloadEntry)
+
+			if tc.enabled && tc.backendLabel != "" {
+				info := d.AmbientIndex.ServiceInfo("default/app.com")
+				if info == nil {
+					t.Fatal("app ServiceEntry missing from ambient index")
+				}
+				assert.Equal(t, info.WaypointBackend.Name, tc.backendLabel)
+				assert.Equal(t, info.WaypointBackend.Namespace, "default")
+			}
+
+			const clusterName = "inbound-vip|80|http|app.com"
+			clusters := xdstest.ExtractClusters(d.Clusters(proxy))
+			// Enrolled services should always return a cluster. Unenrolled services should return
+			// a cluster only when sidecar waypoint routing is enabled and the backend label
+			// selects this waypoint.
+			assert.Equal(t, clusters[clusterName] != nil, tc.enrolled || (tc.enabled && tc.backendLabel == "waypoint"))
+
+			internal := xdstest.ExtractListener("main_internal", d.Listeners(proxy))
+			if internal == nil {
+				t.Fatal("main_internal listener missing")
+			}
+			chain := xdstest.ExtractFilterChain(clusterName, internal)
+			assert.Equal(t, chain != nil, tc.enrolled)
+
+			hasServiceRoute := false
+			for _, fc := range internal.FilterChains {
+				manager := xdstest.ExtractHTTPConnectionManager(t, fc)
+				if manager == nil {
+					continue
+				}
+				for _, vh := range manager.GetRouteConfig().GetVirtualHosts() {
+					for _, route := range vh.Routes {
+						if route.GetRoute().GetCluster() == clusterName {
+							hasServiceRoute = true
+						}
+					}
+				}
+			}
+			assert.Equal(t, hasServiceRoute, tc.enrolled)
+		})
+	}
+}
+
+// Verify that retained waypoint clusters receive fresh endpoints after service detachment without
+// reconnecting the proxy.
+func TestWaypointRetainedClusterEndpointUpdates(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+
+	d, proxy := setupWaypointTest(t, waypointGateway, waypointSvc, waypointInstance,
+		appServiceEntry, appWorkloadEntry)
+	// Send the gateway.networking.k8s.io/gateway-name label in xDS node metadata so Istiod can
+	// match the waypoint-backend target to this waypoint.
+	proxy.Metadata.Labels = proxy.Labels
+	ads := d.Connect(proxy, nil, []string{v3.EndpointType})
+	const clusterName = "inbound-vip|80|http|app.com"
+
+	assertEndpoints := func(want string) {
+		t.Helper()
+		retry.UntilSuccessOrFail(t, func() error {
+			if ads.GetEdsClusters()[clusterName] == nil {
+				return fmt.Errorf("backend cluster %s missing", clusterName)
+			}
+			got := xdstest.ExtractEndpoints(ads.GetEndpoints()[clusterName])
+			if len(got) != 1 || got[0] != want {
+				return fmt.Errorf("endpoints: got %v, want [%s]", got, want)
+			}
+
+			return nil
+		})
+	}
+
+	assertEndpoints("connect_originate;1.1.1.1:80")
+
+	services := clienttest.NewDirectClient[
+		*networkingclient.ServiceEntry,
+		*networkingclient.ServiceEntry,
+		*networkingclient.ServiceEntryList,
+	](t, d.KubeClient())
+
+	storedForBackend := d.Store().Get(gvk.ServiceEntry, "app", "default")
+	if storedForBackend == nil {
+		t.Fatal("app ServiceEntry missing")
+	}
+	updatedForBackend := storedForBackend.DeepCopy()
+	updatedForBackend.Labels[label.IoIstioWaypointBackend.Name] = "waypoint"
+	if _, err := d.Store().Update(updatedForBackend); err != nil {
+		t.Fatalf("setting waypoint-backend label on ServiceEntry default/app: %v", err)
+	}
+
+	svcForBackend := services.Get("app", "default")
+	if svcForBackend == nil {
+		t.Fatal("app ServiceEntry missing from k8s API")
+	}
+	svcForBackend.Labels[label.IoIstioWaypointBackend.Name] = "waypoint"
+	services.Update(svcForBackend)
+
+	retry.UntilSuccessOrFail(t, func() error {
+		info := d.AmbientIndex.ServiceInfo("default/app.com")
+		if info == nil ||
+			info.WaypointBackend.Name != "waypoint" ||
+			info.WaypointBackend.Namespace != "default" {
+			return fmt.Errorf("app.com backend waypoint selection not reconciled")
+		}
+
+		return nil
+	})
+
+	// Remove enrollment from the Istio config store and fake k8s API, keeping service discovery
+	// and the ambient index consistent.
+	storedSvc := d.Store().Get(gvk.ServiceEntry, "app", "default")
+	if storedSvc == nil {
+		t.Fatalf("app ServiceEntry missing")
+	}
+	updatedSvc := storedSvc.DeepCopy()
+	delete(updatedSvc.Labels, label.IoIstioUseWaypoint.Name)
+	if _, err := d.Store().Update(updatedSvc); err != nil {
+		t.Fatalf("unenrolling app ServiceEntry: %v", err)
+	}
+
+	svc := services.Get("app", "default")
+	if svc == nil {
+		t.Fatal("app ServiceEntry missing from k8s API")
+	}
+	delete(svc.Labels, label.IoIstioUseWaypoint.Name)
+	services.Update(svc)
+
+	retry.UntilSuccessOrFail(t, func() error {
+		if len(d.AmbientIndex.ServicesWithWaypoint("default/app.com")) != 0 {
+			return fmt.Errorf("app.com is still attached to a waypoint")
+		}
+
+		return nil
+	})
+
+	assertEndpoints("connect_originate;1.1.1.1:80")
+
+	// Change the backend in the Istio config store and fake k8s API to prove retained clusters
+	// receive fresh endpoints after detachment, rather than only keeping cached endpoints.
+	storedWorkload := d.Store().Get(gvk.WorkloadEntry, "app-a", "default")
+	if storedWorkload == nil {
+		t.Fatal("app-a WorkloadEntry missing")
+	}
+	updatedWorkload := storedWorkload.DeepCopy()
+	updatedWorkload.Spec.(*networking.WorkloadEntry).Address = "1.1.1.2"
+	if _, err := d.Store().Update(updatedWorkload); err != nil {
+		t.Fatalf("updating app-a workload address: %v", err)
+	}
+
+	workloads := clienttest.NewDirectClient[
+		*networkingclient.WorkloadEntry,
+		*networkingclient.WorkloadEntry,
+		*networkingclient.WorkloadEntryList,
+	](t, d.KubeClient())
+
+	workload := workloads.Get("app-a", "default")
+	if workload == nil {
+		t.Fatalf("app-a WorkloadEntry missing from k8s API")
+	}
+	workload.Spec.Address = "1.1.1.2"
+	workloads.Update(workload)
+
+	assertEndpoints("connect_originate;1.1.1.2:80")
+}
+
 func TestWaypointTelemetry(t *testing.T) {
 	telemetry := `apiVersion: telemetry.istio.io/v1
 kind: Telemetry

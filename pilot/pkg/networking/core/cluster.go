@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	wrappers "google.golang.org/protobuf/types/known/wrapperspb"
 
+	"istio.io/api/label"
 	meshconfig "istio.io/api/mesh/v1alpha1"
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/istio/pilot/pkg/features"
@@ -359,6 +360,30 @@ func (configgen *ConfigGeneratorImpl) buildClusters(proxy *model.Proxy, req *mod
 		clusters = append(clusters, inboundPatcher.insertedClusters()...)
 	case model.Waypoint:
 		_, wps := findWaypointResources(proxy, req.Push)
+		backendServices := wps.services
+		if features.EnableSidecarWaypointRouting && !isAmbientEastWestGateway(proxy) {
+			// Backend labels add clusters without changing attachment-based listeners or routes.
+			backendServices = make(map[host.Name]*model.Service)
+			waypointName := proxy.Labels[label.IoK8sNetworkingGatewayGatewayName.Name]
+
+			for _, svc := range proxy.SidecarScope.Services() {
+				if svc.Resolution == model.DynamicDNS && !svc.MeshExternal {
+					continue
+				}
+
+				info := req.Push.ServiceInfo(svc.Attributes.Namespace + "/" + svc.Hostname.String())
+				if info == nil || info.WaypointBackend.Name == "" ||
+					info.WaypointBackend.Name != waypointName ||
+					info.WaypointBackend.Namespace != proxy.ConfigNamespace {
+					continue
+				}
+
+				backendServices[svc.Hostname] = svc
+			}
+			for hostname, svc := range wps.services {
+				backendServices[hostname] = svc
+			}
+		}
 		// Waypoint proxies do not need outbound clusters in most cases, unless we have a route pointing to something
 		outboundPatcher := clusterPatcher{efw: envoyFilterPatches, pctx: networking.EnvoyFilter_SIDECAR_OUTBOUND}
 		outboundServices := waypointOutboundServices(proxy, req.Push, envoyFilterPatches, wps, services)
@@ -373,7 +398,7 @@ func (configgen *ConfigGeneratorImpl) buildClusters(proxy *model.Proxy, req *mod
 		}
 		// Setup inbound clusters
 		inboundPatcher := clusterPatcher{efw: envoyFilterPatches, pctx: networking.EnvoyFilter_SIDECAR_INBOUND}
-		clusters = append(clusters, configgen.buildWaypointInboundClusters(cb, proxy, req.Push, wps.services)...)
+		clusters = append(clusters, configgen.buildWaypointInboundClusters(cb, proxy, req.Push, backendServices)...)
 		clusters = append(clusters, inboundPatcher.insertedClusters()...)
 	default: // Gateways
 		patcher := clusterPatcher{efw: envoyFilterPatches, pctx: networking.EnvoyFilter_GATEWAY}
