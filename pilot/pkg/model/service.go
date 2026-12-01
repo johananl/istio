@@ -1056,6 +1056,7 @@ type AmbientIndexes interface {
 	) sets.String
 	Policies(requested sets.Set[ConfigKey]) []WorkloadAuthorization
 	ServicesForWaypoint(WaypointKey) []*ServiceInfo
+	ServicesForWaypointBackend(types.NamespacedName) []*ServiceInfo
 	WorkloadsForWaypoint(WaypointKey) []*WorkloadInfo
 	// ServiceScope returns service information for services matching the key.
 	// The key idenitifies a service and is in form of namespace/hostname string.
@@ -1176,6 +1177,10 @@ func (u NoopAmbientIndexes) Policies(sets.Set[ConfigKey]) []WorkloadAuthorizatio
 }
 
 func (u NoopAmbientIndexes) ServicesForWaypoint(WaypointKey) []*ServiceInfo {
+	return nil
+}
+
+func (u NoopAmbientIndexes) ServicesForWaypointBackend(types.NamespacedName) []*ServiceInfo {
 	return nil
 }
 
@@ -1304,6 +1309,9 @@ type ServiceInfo struct {
 	// Scope of the service - either local or global based on namespace or service label matching
 	Scope    ServiceScope
 	Waypoint WaypointBindingStatus
+	// WaypointBackend identifies a waypoint selected to receive this service's backend clusters
+	// and endpoints, independently of attachment. The zero value means no waypoint is selected.
+	WaypointBackend types.NamespacedName
 	// MarshaledAddress contains the pre-marshaled representation.
 	// Note: this is an Address -- not a Service.
 	MarshaledAddress *anypb.Any
@@ -1536,6 +1544,7 @@ func (i *ServiceInfo) Equals(other *ServiceInfo) bool {
 		i.DNSConnectStrategy == other.DNSConnectStrategy &&
 		i.Scope == other.Scope &&
 		i.Waypoint.Equals(other.Waypoint) &&
+		i.WaypointBackend == other.WaypointBackend &&
 		i.VisibilityConfigured == other.VisibilityConfigured
 }
 

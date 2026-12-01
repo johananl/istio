@@ -91,6 +91,7 @@ type servicesCollection struct {
 	ByAddress                krt.Index[networkAddress, *model.ServiceInfo]
 	ByOwningWaypointHostname krt.Index[NamespaceHostname, *model.ServiceInfo]
 	ByOwningWaypointIP       krt.Index[networkAddress, *model.ServiceInfo]
+	ByWaypointBackend        krt.Index[types.NamespacedName, *model.ServiceInfo]
 }
 
 type Builder struct {
@@ -455,11 +456,13 @@ func New(options Options) Index {
 		ByOwningWaypointHostname: WorkloadWaypointIndexHostname,
 		ByOwningWaypointIP:       WorkloadWaypointIndexIP,
 	}
+	servicesByWaypointBackend := indexWaypointBackends(WorkloadServices, a.XDSUpdater)
 	a.services = servicesCollection{
 		Collection:               WorkloadServices,
 		ByAddress:                ServiceAddressIndex,
 		ByOwningWaypointHostname: ServiceInfosByOwningWaypointHostname,
 		ByOwningWaypointIP:       ServiceInfosByOwningWaypointIP,
+		ByWaypointBackend:        servicesByWaypointBackend,
 	}
 
 	a.waypoints = waypointsCollection{
@@ -468,6 +471,35 @@ func New(options Options) Index {
 	a.authorizationPolicies = AllPolicies
 
 	return a
+}
+
+func indexWaypointBackends(
+	services krt.Collection[*model.ServiceInfo],
+	updater model.XDSUpdater,
+) krt.Index[types.NamespacedName, *model.ServiceInfo] {
+	if !features.EnableSidecarWaypointRouting {
+		return nil
+	}
+	index := krt.NewIndex(services, "waypointBackend", func(s *model.ServiceInfo) []types.NamespacedName {
+		if s.WaypointBackend.Name == "" {
+			return nil
+		}
+
+		return []types.NamespacedName{s.WaypointBackend}
+	})
+	// Backend label changes affect CDS even if the ambient workload API service is unchanged.
+	services.RegisterBatch(krt.BatchedEventFilter(
+		func(s *model.ServiceInfo) types.NamespacedName { return s.WaypointBackend },
+		PushXds(updater, func(s *model.ServiceInfo) model.ConfigKey {
+			if s.WaypointBackend.Name == "" {
+				return model.ConfigKey{}
+			}
+
+			return model.ConfigKey{Kind: kind.ServiceEntry, Name: s.Service.GetHostname(), Namespace: s.Service.GetNamespace()}
+		}),
+	), false)
+
+	return index
 }
 
 func (a *index) buildAndRegisterPolicyCollections(
@@ -760,6 +792,15 @@ func (a *index) ServicesForWaypoint(key model.WaypointKey) []*model.ServiceInfo 
 	}
 	// Response is unsorted; it is up to the caller to sort
 	return maps.Values(out)
+}
+
+// ServicesForWaypointBackend returns services that explicitly select the named waypoint for backend clusters.
+func (a *index) ServicesForWaypointBackend(waypoint types.NamespacedName) []*model.ServiceInfo {
+	if a.services.ByWaypointBackend == nil {
+		return nil
+	}
+
+	return a.services.ByWaypointBackend.Lookup(waypoint)
 }
 
 func (a *index) WorkloadsForWaypoint(key model.WaypointKey) []*model.WorkloadInfo {

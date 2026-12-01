@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	extensions "istio.io/api/extensions/v1alpha1"
+	"istio.io/api/label"
 	meshconfig "istio.io/api/mesh/v1alpha1"
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/api/security/v1beta1"
@@ -1358,10 +1359,10 @@ func (ps *PushContext) gatewayScope(proxy *Proxy) *SidecarScope {
 }
 
 // waypointScopeServices returns the services a waypoint's scope needs: the waypoint's own service, the services
-// attached to it, the destinations of their mesh VirtualServices, and services referenced by extensions. The
-// identity is a fingerprint of that set, so waypoints and pods that resolve the same set share a scope and any
-// change to the set selects a new one. It is empty when the waypoint cannot be identified, which keeps the
-// namespace-wide scope.
+// attached to it, the destinations of their mesh VirtualServices, services referenced by extensions, and
+// explicit backends. The identity is a fingerprint of that set, so waypoints and pods that resolve the same set
+// share a scope and any change to the set selects a new one. It is empty when the waypoint cannot be identified,
+// which keeps the namespace-wide scope.
 func (ps *PushContext) waypointScopeServices(proxy *Proxy) (string, []*Service) {
 	if ps.ambientIndex == nil || len(proxy.ServiceTargets) == 0 {
 		return "", nil
@@ -1381,6 +1382,20 @@ func (ps *PushContext) waypointScopeServices(proxy *Proxy) (string, []*Service) 
 
 	wantedNamespaced, hosts := ps.extraServicesForProxy(proxy, ps.EnvoyFilters(proxy), attached)
 	wanted.Merge(hosts)
+
+	// Include explicitly selected backends even when they aren't attached to the waypoint.
+	if features.EnableSidecarWaypointRouting {
+		if name := proxy.Labels[label.IoK8sNetworkingGatewayGatewayName.Name]; name != "" {
+			for _, info := range ps.ambientIndex.ServicesForWaypointBackend(
+				types.NamespacedName{Namespace: proxy.ConfigNamespace, Name: name},
+			) {
+				wantedNamespaced.Insert(NamespacedHostname{
+					Namespace: info.Service.GetNamespace(),
+					Hostname:  host.Name(info.Service.GetHostname()),
+				})
+			}
+		}
+	}
 
 	out := ps.servicesExportedToNamespaceByHostname(proxy.ConfigNamespace, wanted, wantedNamespaced)
 	return waypointScopeID(out), out
