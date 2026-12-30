@@ -22,11 +22,9 @@ import (
 	"istio.io/api/annotation"
 	"istio.io/api/label"
 	"istio.io/istio/pilot/pkg/features"
-	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/serviceregistry/util/xdsfake"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/maps"
-	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/test"
 	"istio.io/istio/pkg/test/util/assert"
 )
@@ -57,15 +55,15 @@ func TestWaypointInterop(t *testing.T) {
 			// the two types return different keys.. rename to make it more clear
 			addressUpdate := s.svcXdsName
 			edsUpdate := s.hostnameForService
-			assertServicesWithWaypoint := func(want ...string) {
+			assertWaypoint := func(want string) {
 				t.Helper()
-				fetch := func() []string {
-					got := s.ServicesWithWaypoint(s.svcXdsName("svc1"))
-					return slices.Map(got, func(e model.ServiceWaypointInfo) string {
-						return e.Service.Hostname + "/" + e.WaypointHostname
-					})
-				}
-				assert.EventuallyEqual(t, fetch, want)
+				assert.EventuallyEqual(t, func() string {
+					got := s.WaypointForService(s.svcXdsName("svc1"))
+					if got == nil {
+						return ""
+					}
+					return got.Service.Hostname + "/" + got.WaypointHostname
+				}, want)
 			}
 
 			s.addService(t, "svc1",
@@ -73,7 +71,7 @@ func TestWaypointInterop(t *testing.T) {
 				map[string]string{},
 				[]int32{80}, map[string]string{"app": "a"}, "10.0.0.2")
 			s.assertEvent(t, addressUpdate("svc1"))
-			assertServicesWithWaypoint()
+			assertWaypoint("")
 
 			// Add waypoint...
 			// We should get a service update for EDS to update
@@ -84,14 +82,14 @@ func TestWaypointInterop(t *testing.T) {
 				map[string]string{},
 				[]int32{80}, map[string]string{"app": "waypoint"}, "10.0.0.1")
 			s.assertEvent(t, addressUpdate("wp-svc"), addressUpdate("svc1"), edsUpdate("svc1"))
-			assertServicesWithWaypoint(s.hostnameForService("svc1") + "/" + s.hostnameForService("wp-svc"))
+			assertWaypoint(s.hostnameForService("svc1") + "/" + s.hostnameForService("wp-svc"))
 
 			// add a waypoint instance... we should get an EDS update
 			s.addPods(t, "127.0.0.4", "wp-pod1", "wp-sa", map[string]string{"app": "waypoint"}, nil, true, corev1.PodRunning)
 			s.assertEvent(t, s.podXdsName("wp-pod1"), edsUpdate("svc1"))
 			s.addPods(t, "127.0.0.5", "wp-pod2", "wp-sa", map[string]string{"app": "waypoint"}, nil, true, corev1.PodRunning)
 			s.assertEvent(t, s.podXdsName("wp-pod2"), edsUpdate("svc1"))
-			assertServicesWithWaypoint(s.hostnameForService("svc1") + "/" + s.hostnameForService("wp-svc"))
+			assertWaypoint(s.hostnameForService("svc1") + "/" + s.hostnameForService("wp-svc"))
 
 			// now we are going to change to a different waypoint, this will be hostname based
 			s.addWaypointSpecificAddress(t, "", "example.com", "wp-svc-host", constants.AllTraffic, true)
@@ -100,7 +98,7 @@ func TestWaypointInterop(t *testing.T) {
 				map[string]string{},
 				[]int32{80}, map[string]string{"app": "a"}, "10.0.0.2")
 			s.assertEvent(t, addressUpdate("svc1"), edsUpdate("svc1"))
-			assertServicesWithWaypoint(s.hostnameForService("svc1") + "/" + "example.com")
+			assertWaypoint(s.hostnameForService("svc1") + "/" + "example.com")
 		})
 	}
 }
@@ -138,11 +136,11 @@ func TestWaypointInteropCanary(t *testing.T) {
 
 	// The weighted set should resolve to both waypoints.
 	assert.EventuallyEqual(t, func() int {
-		got := s.ServicesWithWaypoint(s.svcXdsName("svc1"))
-		if len(got) == 0 {
+		got := s.WaypointForService(s.svcXdsName("svc1"))
+		if got == nil {
 			return 0
 		}
-		return len(got[0].WeightedWaypoints)
+		return len(got.WeightedWaypoints)
 	}, 2)
 
 	// Primary waypoint pod changes still push EDS for svc1.

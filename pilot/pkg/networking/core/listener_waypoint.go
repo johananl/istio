@@ -371,15 +371,11 @@ func (lb *ListenerBuilder) buildWaypointInboundConnectTerminate() *listener.List
 // findServiceWaypoint returns the waypoint for the given service, and whether it should
 // be used for from-ingress traffic.
 func (lb *ListenerBuilder) findServiceWaypoint(svc *model.Service) (host.Name, bool) {
-	ws := lb.push.ServicesWithWaypoint(svc.Attributes.Namespace + "/" + string(svc.Hostname))
-	if len(ws) == 0 {
+	wp := lb.push.WaypointForService(svc.Attributes.Namespace + "/" + string(svc.Hostname))
+	if wp == nil {
 		return "", false
 	}
-	if len(ws) > 1 {
-		log.Warnf("unexpected multiple waypoint services for %s", svc.Hostname)
-	}
-	waypoint := ws[0]
-	return host.Name(waypoint.WaypointHostname), waypoint.IngressUseWaypoint
+	return host.Name(wp.WaypointHostname), wp.IngressUseWaypoint
 }
 
 // This is the regular waypoint flow, where we terminate the tunnel, and then re-encap.

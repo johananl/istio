@@ -636,7 +636,7 @@ func TestWaypointRetainedClusterEndpointUpdates(t *testing.T) {
 	services.Update(svc)
 
 	retry.UntilSuccessOrFail(t, func() error {
-		if len(d.AmbientIndex.ServicesWithWaypoint("default/app.com")) != 0 {
+		if d.AmbientIndex.WaypointForService("default/app.com") != nil {
 			return fmt.Errorf("app.com is still attached to a waypoint")
 		}
 

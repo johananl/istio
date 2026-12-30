@@ -169,44 +169,38 @@ func RegisterEdsShim(
 		}), false)
 }
 
-func (a *index) ServicesWithWaypoint(key string) []model.ServiceWaypointInfo {
-	res := []model.ServiceWaypointInfo{}
-	var svcs []*model.ServiceInfo
-	if key == "" {
-		svcs = a.services.List()
-	} else if svc := ptr.Flatten(a.services.GetKey(key)); svc != nil {
-		svcs = []*model.ServiceInfo{svc}
+func (a *index) WaypointForService(key string) *model.ServiceWaypointInfo {
+	s := ptr.Flatten(a.services.GetKey(key))
+	if s == nil {
+		return nil
 	}
-	for _, s := range svcs {
-		wp := s.Service.GetWaypoint()
-		useWaypoint := ingressUseWaypoint(*s, a.namespaces.GetKey(s.Service.Namespace))
-		wi := model.ServiceWaypointInfo{
-			Service:            s.Service,
-			IngressUseWaypoint: useWaypoint,
-		}
-		if wp == nil {
+	wp := s.Service.GetWaypoint()
+	useWaypoint := ingressUseWaypoint(*s, a.namespaces.GetKey(s.Service.Namespace))
+	wi := model.ServiceWaypointInfo{
+		Service:            s.Service,
+		IngressUseWaypoint: useWaypoint,
+	}
+	if wp == nil {
+		return nil
+	}
+	wi.WaypointHostname = a.resolveWaypointHostname(wp)
+	if wi.WaypointHostname == "" {
+		// Primary waypoint address (an IP) resolved to no known waypoint service.
+		return nil
+	}
+	// Resolve weighted waypoints for gateway EDS.
+	for _, ww := range s.Service.GetWeightedWaypoints() {
+		h := a.resolveWaypointHostname(ww.GetDestination())
+		if h == "" {
 			continue
 		}
-		wi.WaypointHostname = a.resolveWaypointHostname(wp)
-		if wi.WaypointHostname == "" {
-			// Primary waypoint address (an IP) resolved to no known waypoint service.
-			continue
-		}
-		// Resolve weighted waypoints for gateway EDS.
-		for _, ww := range s.Service.GetWeightedWaypoints() {
-			h := a.resolveWaypointHostname(ww.GetDestination())
-			if h == "" {
-				continue
-			}
-			wi.WeightedWaypoints = append(wi.WeightedWaypoints, model.WeightedWaypointHostname{
-				Hostname:      h,
-				HboneMtlsPort: ww.GetDestination().GetHboneMtlsPort(),
-				Weight:        ww.GetWeight(),
-			})
-		}
-		res = append(res, wi)
+		wi.WeightedWaypoints = append(wi.WeightedWaypoints, model.WeightedWaypointHostname{
+			Hostname:      h,
+			HboneMtlsPort: ww.GetDestination().GetHboneMtlsPort(),
+			Weight:        ww.GetWeight(),
+		})
 	}
-	return res
+	return &wi
 }
 
 // resolveWaypointHostname resolves hostname waypoints directly and IP waypoints via services.

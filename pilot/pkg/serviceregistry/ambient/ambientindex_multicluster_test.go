@@ -945,16 +945,16 @@ func TestMulticlusterAmbientIndex_SplitHorizonPreservesWaypoint(t *testing.T) {
 		return nil
 	})
 
-	// Verify ServicesWithWaypoint also returns the correct IngressUseWaypoint
+	// Verify WaypointForService also returns the correct IngressUseWaypoint
 	retry.UntilSuccessOrFail(t, func() error {
-		svcs := s.ServicesWithWaypoint(svcKey)
-		if len(svcs) == 0 {
-			return fmt.Errorf("ServicesWithWaypoint returned 0 results")
+		wp := s.WaypointForService(svcKey)
+		if wp == nil {
+			return fmt.Errorf("WaypointForService returned nil")
 		}
-		if !svcs[0].IngressUseWaypoint {
-			return fmt.Errorf("expected ServicesWithWaypoint to return IngressUseWaypoint=true, got false")
+		if !wp.IngressUseWaypoint {
+			return fmt.Errorf("expected WaypointForService to return IngressUseWaypoint=true, got false")
 		}
-		if svcs[0].WaypointHostname == "" {
+		if wp.WaypointHostname == "" {
 			return fmt.Errorf("expected WaypointHostname to be set, got empty")
 		}
 		return nil

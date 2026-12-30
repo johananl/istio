@@ -1093,24 +1093,20 @@ func (b *EndpointBuilder) findServiceWaypoint(endpointIndex *model.EndpointIndex
 		return nil, false
 	}
 
-	svcs := b.push.ServicesWithWaypoint(b.service.Attributes.Namespace + "/" + string(b.hostname))
-	if len(svcs) == 0 {
+	wp := b.push.WaypointForService(b.service.Attributes.Namespace + "/" + string(b.hostname))
+	if wp == nil {
 		// Service isn't captured by a waypoint
 		return nil, false
 	}
-	if len(svcs) > 1 {
-		log.Warnf("unexpected multiple waypoint services for %v", b.clusterName)
-	}
-	svc := svcs[0]
 	// They need to explicitly opt-in on the service to send from ingress -> waypoint
-	if !svc.IngressUseWaypoint && !isEastWestGateway(b.proxy) {
+	if !wp.IngressUseWaypoint && !isEastWestGateway(b.proxy) {
 		return nil, false
 	}
 	// Weighted waypoints override the single primary waypoint for gateway endpoint generation.
-	if len(svc.WeightedWaypoints) > 0 {
-		return b.weightedWaypointEndpoints(svc, endpointIndex)
+	if len(wp.WeightedWaypoints) > 0 {
+		return b.weightedWaypointEndpoints(*wp, endpointIndex)
 	}
-	eps := b.waypointEndpoints(svc.WaypointHostname, int(svc.Service.GetWaypoint().GetHboneMtlsPort()), endpointIndex)
+	eps := b.waypointEndpoints(wp.WaypointHostname, int(wp.Service.GetWaypoint().GetHboneMtlsPort()), endpointIndex)
 	return eps, true
 }
 

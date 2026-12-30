@@ -1047,7 +1047,7 @@ type ServiceDiscovery interface {
 }
 
 type AmbientIndexes interface {
-	ServicesWithWaypoint(key string) []ServiceWaypointInfo
+	WaypointForService(key string) *ServiceWaypointInfo
 	AddressInformation(addresses sets.String) ([]AddressInfo, sets.String)
 	AdditionalPodSubscriptions(
 		proxy *Proxy,
@@ -1192,7 +1192,7 @@ func (u NoopAmbientIndexes) WorkloadsForWaypoint(WaypointKey) []*WorkloadInfo {
 	return nil
 }
 
-func (u NoopAmbientIndexes) ServicesWithWaypoint(string) []ServiceWaypointInfo {
+func (u NoopAmbientIndexes) WaypointForService(string) *ServiceWaypointInfo {
 	return nil
 }
 

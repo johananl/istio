@@ -3062,10 +3062,9 @@ func (ps *PushContext) ServicesForWaypoint(key WaypointKey) []*ServiceInfo {
 	return ps.ambientIndex.ServicesForWaypoint(key)
 }
 
-// ServicesWithWaypoint returns all services associated with any waypoint.
-// Key can optionally be provided in the form 'namespace/hostname'. If unset, all are returned
-func (ps *PushContext) ServicesWithWaypoint(key string) []ServiceWaypointInfo {
-	return ps.ambientIndex.ServicesWithWaypoint(key)
+// WaypointForService returns waypoint information for the service identified by key, or nil if none exists.
+func (ps *PushContext) WaypointForService(key string) *ServiceWaypointInfo {
+	return ps.ambientIndex.WaypointForService(key)
 }
 
 // ServiceInfo returns the ambient info about the given service, if present.
