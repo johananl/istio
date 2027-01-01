@@ -45,6 +45,7 @@ import (
 	"istio.io/istio/pilot/pkg/serviceregistry/memory"
 	"istio.io/istio/pilot/pkg/serviceregistry/provider"
 	"istio.io/istio/pilot/pkg/xds"
+	"istio.io/istio/pilot/pkg/xds/endpoints"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	xdsfake "istio.io/istio/pilot/test/xds"
 	"istio.io/istio/pilot/test/xdstest"
@@ -2736,6 +2737,7 @@ func (s sidecarWaypointIndex) WaypointForService(key string) *model.ServiceWaypo
 // TestSidecarWaypointEDSUpdate verifies that sidecar EDS replaces stale waypoint endpoints after an update.
 func TestSidecarWaypointEDSUpdate(t *testing.T) {
 	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+	test.SetForTest(t, &features.EnableUnsafeAssertions, true)
 
 	const (
 		namespace           = "default"
@@ -2797,6 +2799,9 @@ func TestSidecarWaypointEDSUpdate(t *testing.T) {
 			EndpointPort:    15008,
 		}})
 	}
+	clearWaypointEndpoints := func() {
+		s.MemRegistry.SetEndpoints(waypointHostname, namespace, nil)
+	}
 	setWaypointEndpoint(initialWaypointIP)
 	// Register a backend endpoint so the unenrollment check detects accidental backend fallback
 	// instead of passing because no backend endpoints exist.
@@ -2808,7 +2813,9 @@ func TestSidecarWaypointEDSUpdate(t *testing.T) {
 	s.EnsureSynced(t)
 
 	proxy := s.SetupProxy(&model.Proxy{Type: model.SidecarProxy})
-	clusterName := model.BuildSubsetKey(model.TrafficDirectionOutboundWaypoint, "", host.Name(destinationHostname), 80)
+	clusterName := model.BuildSubsetKey(
+		model.TrafficDirectionOutboundWaypoint, "", host.Name(destinationHostname), 80,
+	)
 	watched := &model.WatchedResource{ResourceNames: sets.New(clusterName)}
 	generator := s.Discovery.Generators[v3.EndpointType]
 	generate := func(req *model.PushRequest) []string {
@@ -2830,20 +2837,50 @@ func TestSidecarWaypointEDSUpdate(t *testing.T) {
 
 	initial := generate(&model.PushRequest{Push: s.PushContext(), Start: time.Now(), Forced: true})
 	assert.Equal(t, initial, []string{"connect_originate;" + destinationVIP + ":80;" + initialWaypointIP + ":15008"})
+	builder := endpoints.NewEndpointBuilder(clusterName, proxy, s.PushContext())
+	if s.Discovery.Cache.Get(&builder) == nil {
+		t.Fatal("expected sidecar waypoint EDS to be cached")
+	}
 
-	setWaypointEndpoint(updatedWaypointIP)
-	updated := generate(&model.PushRequest{
-		Push:  s.PushContext(),
-		Start: time.Now(),
+	clearWaypointEndpoints()
+	emptyUpdate := &model.PushRequest{
+		Push: s.PushContext(),
 		ConfigsUpdated: sets.New(model.ConfigKey{
 			Kind:      kind.Endpoints,
 			Name:      waypointHostname,
 			Namespace: namespace,
 		}),
-	})
+	}
+	s.Discovery.Cache.Clear(emptyUpdate.ConfigsUpdated)
+	emptyUpdate.Start = time.Now()
+	if s.Discovery.Cache.Get(&builder) != nil {
+		t.Fatal("waypoint endpoint update did not evict the cached sidecar EDS")
+	}
+	empty := generate(emptyUpdate)
+	assert.Equal(t, len(empty), 0, "waypoint with no ready endpoints should produce an empty CLA")
+	if s.Discovery.Cache.Get(&builder) == nil {
+		t.Fatal("expected empty sidecar waypoint EDS to be cached with endpoint dependencies")
+	}
+
+	setWaypointEndpoint(updatedWaypointIP)
+	update := &model.PushRequest{
+		Push: s.PushContext(),
+		ConfigsUpdated: sets.New(model.ConfigKey{
+			Kind:      kind.Endpoints,
+			Name:      waypointHostname,
+			Namespace: namespace,
+		}),
+	}
+	s.Discovery.Cache.Clear(update.ConfigsUpdated)
+	update.Start = time.Now()
+	if s.Discovery.Cache.Get(&builder) != nil {
+		t.Fatal("waypoint endpoint update did not evict the cached sidecar EDS")
+	}
+	updated := generate(update)
 	assert.Equal(t, updated, []string{"connect_originate;" + destinationVIP + ":80;" + updatedWaypointIP + ":15008"})
 
 	ambientIndex.key = ""
+	s.Discovery.Cache.ClearAll()
 
 	unenrolled := generate(&model.PushRequest{
 		Push:   s.PushContext(),
@@ -2852,6 +2889,165 @@ func TestSidecarWaypointEDSUpdate(t *testing.T) {
 	})
 	assert.Equal(t, len(unenrolled), 0,
 		"an old delegation cluster must not fall back to backend endpoints after unenrollment")
+}
+
+func TestSidecarWaypointEDSWarmCacheHit(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+	test.SetForTest(t, &features.EnableUnsafeAssertions, false)
+
+	const (
+		namespace           = "default"
+		destinationHostname = "app.default.svc.cluster.local"
+		waypointHostname    = "waypoint.default.svc.cluster.local"
+	)
+	destinationService := &model.Service{
+		Hostname:       host.Name(destinationHostname),
+		DefaultAddress: "10.0.0.1",
+		Ports:          model.PortList{{Name: "http", Port: 80, Protocol: protocol.HTTP}},
+		Attributes:     model.ServiceAttributes{Name: "app", Namespace: namespace},
+	}
+	waypointService := &model.Service{
+		Hostname:   host.Name(waypointHostname),
+		Ports:      model.PortList{{Name: "hbone", Port: 15008, Protocol: protocol.HTTP}},
+		Attributes: model.ServiceAttributes{Name: "waypoint", Namespace: namespace},
+	}
+	ambientIndex := &sidecarWaypointIndex{
+		key: namespace + "/" + destinationHostname,
+		info: model.ServiceWaypointInfo{
+			Service: &workloadapi.Service{
+				Name:      "app",
+				Namespace: namespace,
+				Hostname:  destinationHostname,
+				Waypoint: &workloadapi.GatewayAddress{
+					Destination: &workloadapi.GatewayAddress_Hostname{
+						Hostname: &workloadapi.NamespacedHostname{
+							Namespace: namespace,
+							Hostname:  waypointHostname,
+						},
+					},
+					HboneMtlsPort: 15008,
+				},
+			},
+			WaypointHostname: waypointHostname,
+		},
+	}
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{
+		Services:     []*model.Service{destinationService, waypointService},
+		AmbientIndex: ambientIndex,
+	})
+	s.MemRegistry.SetEndpoints(waypointHostname, namespace, []*model.IstioEndpoint{{
+		Addresses:       []string{"192.0.2.1"},
+		ServicePortName: "hbone",
+		EndpointPort:    15008,
+	}})
+	s.EnsureSynced(t)
+
+	proxy := s.SetupProxy(&model.Proxy{Type: model.SidecarProxy})
+	clusterName := model.BuildSubsetKey(
+		model.TrafficDirectionOutboundWaypoint, "", host.Name(destinationHostname), 80,
+	)
+	watched := &model.WatchedResource{ResourceNames: sets.New(clusterName)}
+	generator := s.Discovery.Generators[v3.EndpointType]
+	generate := func() (model.XdsLogDetails, []string) {
+		t.Helper()
+		resources, details, err := generator.Generate(proxy, watched, &model.PushRequest{
+			Push: s.PushContext(), Start: time.Now(), Forced: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resources) != 1 {
+			t.Fatalf("expected one EDS resource, got %d", len(resources))
+		}
+		cla := &endpoint.ClusterLoadAssignment{}
+		if err := resources[0].Resource.UnmarshalTo(cla); err != nil {
+			t.Fatalf("failed to unmarshal EDS resource: %v", err)
+		}
+		return details, xdstest.ExtractEndpoints(cla)
+	}
+
+	firstDetails, first := generate()
+	assert.Equal(t, first, []string{"connect_originate;10.0.0.1:80;192.0.2.1:15008"})
+	if !strings.Contains(firstDetails.AdditionalInfo, "cached:0/1") {
+		t.Fatalf("first generation should miss the cache, got %q", firstDetails.AdditionalInfo)
+	}
+	secondDetails, second := generate()
+	assert.Equal(t, second, first)
+	if !strings.Contains(secondDetails.AdditionalInfo, "cached:1/1") {
+		t.Fatalf("second generation should hit the cache, got %q", secondDetails.AdditionalInfo)
+	}
+}
+
+func TestSidecarWaypointEDSNotCachedWhenWaypointIsInvisible(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+
+	const (
+		namespace           = "default"
+		destinationHostname = "app.default.svc.cluster.local"
+		waypointHostname    = "waypoint.default.svc.cluster.local"
+	)
+	destinationService := &model.Service{
+		Hostname:       host.Name(destinationHostname),
+		DefaultAddress: "10.0.0.1",
+		Ports:          model.PortList{{Name: "http", Port: 80, Protocol: protocol.HTTP}},
+		Attributes:     model.ServiceAttributes{Name: "app", Namespace: namespace},
+	}
+	waypointService := &model.Service{
+		Hostname:   host.Name(waypointHostname),
+		Ports:      model.PortList{{Name: "hbone", Port: 15008, Protocol: protocol.HTTP}},
+		Attributes: model.ServiceAttributes{Name: "waypoint", Namespace: namespace},
+	}
+	ambientIndex := &sidecarWaypointIndex{
+		key: namespace + "/" + destinationHostname,
+		info: model.ServiceWaypointInfo{
+			Service: &workloadapi.Service{
+				Name:      "app",
+				Namespace: namespace,
+				Hostname:  destinationHostname,
+				Waypoint: &workloadapi.GatewayAddress{
+					Destination: &workloadapi.GatewayAddress_Hostname{
+						Hostname: &workloadapi.NamespacedHostname{
+							Namespace: namespace,
+							Hostname:  waypointHostname,
+						},
+					},
+					HboneMtlsPort: 15008,
+				},
+			},
+			WaypointHostname: waypointHostname,
+		},
+	}
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{
+		ConfigString: `
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: default
+  namespace: default
+spec:
+  egress:
+  - hosts:
+    - "default/app.default.svc.cluster.local"
+`,
+		Services:     []*model.Service{destinationService, waypointService},
+		AmbientIndex: ambientIndex,
+	})
+	s.EnsureSynced(t)
+	proxy := s.SetupProxy(&model.Proxy{Type: model.SidecarProxy})
+	if proxy.SidecarScope.GetService(host.Name(destinationHostname)) == nil {
+		t.Fatal("destination service should be visible to the sidecar")
+	}
+	if proxy.SidecarScope.GetService(host.Name(waypointHostname)) != nil {
+		t.Fatal("waypoint service should be hidden from the sidecar")
+	}
+
+	clusterName := model.BuildSubsetKey(
+		model.TrafficDirectionOutboundWaypoint, "", host.Name(destinationHostname), 80,
+	)
+	builder := endpoints.NewEndpointBuilder(clusterName, proxy, s.PushContext())
+	if builder.Cacheable() {
+		t.Fatal("EDS must not be cached when the selected waypoint is outside the proxy's service view")
+	}
 }
 
 func TestSidecarWaypointEnrollmentPreservesOldHTTPPath(t *testing.T) {

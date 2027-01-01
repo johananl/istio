@@ -34,6 +34,7 @@ import (
 	"istio.io/istio/pkg/config/labels"
 	"istio.io/istio/pkg/config/mesh/meshwatcher"
 	"istio.io/istio/pkg/config/protocol"
+	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/kube"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/test"
@@ -927,12 +928,93 @@ func TestCacheableWithSidecarWaypointRouting(t *testing.T) {
 	}
 
 	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
-	if b.Cacheable() {
-		t.Fatal("sidecar waypoint EDS must not be cached without waypoint dependencies")
+	if !b.Cacheable() {
+		t.Fatal("direct sidecar EDS should remain cacheable with waypoint routing enabled")
 	}
 
 	test.SetForTest(t, &features.EnableSidecarWaypointRouting, false)
 	if !b.Cacheable() {
 		t.Fatal("ordinary sidecar EDS should remain cacheable")
+	}
+}
+
+func TestSidecarWaypointCacheKeyIncludesWaypointIdentity(t *testing.T) {
+	newBuilder := func(info model.ServiceWaypointInfo) *EndpointBuilder {
+		return &EndpointBuilder{
+			clusterName:            "outbound_waypoint|80||app.default.svc.cluster.local",
+			destinationRule:        &model.ConsolidatedDestRule{},
+			service:                &model.Service{Hostname: "app.default.svc.cluster.local"},
+			nodeType:               model.SidecarProxy,
+			dir:                    model.TrafficDirectionOutboundWaypoint,
+			sidecarWaypointRouting: true,
+			sidecarWaypointInfo:    &info,
+		}
+	}
+	primary := model.ServiceWaypointInfo{
+		Service: &workloadapi.Service{
+			Waypoint: &workloadapi.GatewayAddress{HboneMtlsPort: 15008},
+		},
+		WaypointHostname: "waypoint.default.svc.cluster.local",
+	}
+	primaryKey := newBuilder(primary).Key()
+	primaryChanges := []model.ServiceWaypointInfo{
+		{
+			Service: &workloadapi.Service{
+				Waypoint: &workloadapi.GatewayAddress{HboneMtlsPort: 15009},
+			},
+			WaypointHostname: primary.WaypointHostname,
+		},
+		{
+			Service:          primary.Service,
+			WaypointHostname: "other.default.svc.cluster.local",
+		},
+	}
+	for _, changed := range primaryChanges {
+		if got := newBuilder(changed).Key(); got == primaryKey {
+			t.Fatal("primary waypoint identity and port must affect the EDS cache key")
+		}
+	}
+
+	weighted := model.ServiceWaypointInfo{
+		WeightedWaypoints: []model.WeightedWaypointHostname{{
+			Hostname: "waypoint.default.svc.cluster.local", HboneMtlsPort: 15008, Weight: 80,
+		}},
+	}
+	weightedKey := newBuilder(weighted).Key()
+	weightedChanges := []model.ServiceWaypointInfo{
+		{
+			WeightedWaypoints: []model.WeightedWaypointHostname{{
+				Hostname: "other.default.svc.cluster.local", HboneMtlsPort: 15008, Weight: 80,
+			}},
+		},
+		{
+			WeightedWaypoints: []model.WeightedWaypointHostname{{
+				Hostname: "waypoint.default.svc.cluster.local", HboneMtlsPort: 15009, Weight: 80,
+			}},
+		},
+		{
+			WeightedWaypoints: []model.WeightedWaypointHostname{{
+				Hostname: "waypoint.default.svc.cluster.local", HboneMtlsPort: 15008, Weight: 20,
+			}},
+		},
+	}
+	for _, changed := range weightedChanges {
+		if got := newBuilder(changed).Key(); got == weightedKey {
+			t.Fatal("weighted waypoint identity, port, and weight must affect the EDS cache key")
+		}
+	}
+
+	builderWithWaypointNamespace := func(namespace string) *EndpointBuilder {
+		builder := newBuilder(primary)
+		builder.sidecarWaypointDependencies = []model.ConfigHash{
+			(model.ConfigKey{
+				Kind: kind.ServiceEntry, Name: "waypoint.default.svc.cluster.local", Namespace: namespace,
+			}).HashCode(),
+		}
+		return builder
+	}
+	if builderWithWaypointNamespace("namespace-a").Key() ==
+		builderWithWaypointNamespace("namespace-b").Key() {
+		t.Fatal("resolved waypoint service namespace must affect the EDS cache key")
 	}
 }

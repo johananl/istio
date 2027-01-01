@@ -91,6 +91,11 @@ type EndpointBuilder struct {
 	isSelfDiscoveryCluster          bool
 	supportsUnhealthyEndpoints      bool
 
+	sidecarWaypointRouting      bool
+	sidecarWaypointInfo         *model.ServiceWaypointInfo
+	sidecarWaypointCacheable    bool
+	sidecarWaypointDependencies []model.ConfigHash
+
 	// unknownIdentity is set by BuildClusterLoadAssignment when an mTLS endpoint
 	// uses a service account missing from this push's SAN list. Not part of the key.
 	unknownIdentity bool
@@ -152,12 +157,19 @@ func NewCDSEndpointBuilder(
 
 		canonicalServiceForMeshExternal: features.CanonicalServiceForMeshExternalServiceEntry,
 		isSelfDiscoveryCluster:          clusterName == util.SelfDiscoveryCluster,
+
+		sidecarWaypointRouting: features.EnableSidecarWaypointRouting &&
+			proxy.Type == model.SidecarProxy &&
+			dir == model.TrafficDirectionOutboundWaypoint,
 	}
 
 	b.populateSubsetInfo()
 	b.populateFailoverPriorityLabels()
 	if features.EnableAmbientMultiNetwork {
 		b.populateAmbientServiceInfo()
+	}
+	if b.sidecarWaypointRouting {
+		b.populateSidecarWaypointCacheInfo()
 	}
 	return &b
 }
@@ -355,6 +367,40 @@ func (b *EndpointBuilder) WriteHash(h hash.Hash) {
 		h.WriteString(strconv.Itoa(b.port))
 		h.Write(Separator)
 	}
+
+	if b.nodeType == model.SidecarProxy && b.dir == model.TrafficDirectionOutboundWaypoint {
+		h.WriteString(strconv.FormatBool(b.sidecarWaypointRouting))
+		h.Write(Separator)
+		if b.sidecarWaypointInfo != nil {
+			info := b.sidecarWaypointInfo
+			if len(info.WeightedWaypoints) > 0 {
+				h.WriteString("weighted")
+				h.Write(Separator)
+				for _, waypoint := range info.WeightedWaypoints {
+					h.WriteString(waypoint.Hostname)
+					h.Write(Slash)
+					h.WriteString(strconv.FormatUint(uint64(waypoint.HboneMtlsPort), 10))
+					h.Write(Slash)
+					h.WriteString(strconv.FormatUint(uint64(waypoint.Weight), 10))
+					h.Write(Separator)
+				}
+			} else {
+				h.WriteString("primary")
+				h.Write(Separator)
+				h.WriteString(info.WaypointHostname)
+				h.Write(Slash)
+				h.WriteString(strconv.FormatUint(uint64(
+					info.Service.GetWaypoint().GetHboneMtlsPort(),
+				), 10))
+				h.Write(Separator)
+			}
+		}
+		for _, dependency := range b.sidecarWaypointDependencies {
+			h.WriteString(strconv.FormatUint(uint64(dependency), 10))
+			h.Write(Separator)
+		}
+		h.Write(Separator)
+	}
 }
 
 func (b *EndpointBuilder) Cacheable() bool {
@@ -364,10 +410,7 @@ func (b *EndpointBuilder) Cacheable() bool {
 	if b.service == nil {
 		return false
 	}
-	// Waypoint selection and waypoint endpoints are not represented in the cache dependencies.
-	// TODO: Include waypoint selection and endpoint dependencies in cache invalidation to safely
-	// cache EDS for waypoint-routed sidecars.
-	if b.nodeType == model.SidecarProxy && features.EnableSidecarWaypointRouting {
+	if b.sidecarWaypointRouting && !b.sidecarWaypointCacheable {
 		return false
 	}
 	// The cache key includes the port through the cluster name but doesn't reflect the service's
@@ -378,7 +421,7 @@ func (b *EndpointBuilder) Cacheable() bool {
 
 func (b *EndpointBuilder) DependentConfigs() []model.ConfigHash {
 	drs := b.destinationRule.GetFrom()
-	configs := make([]model.ConfigHash, 0, len(drs)+2)
+	configs := make([]model.ConfigHash, 0, len(drs)+2+len(b.sidecarWaypointDependencies))
 	if b.destinationRule != nil {
 		for _, dr := range drs {
 			configs = append(configs, model.ConfigKey{
@@ -400,8 +443,9 @@ func (b *EndpointBuilder) DependentConfigs() []model.ConfigHash {
 			}.HashCode(),
 		)
 	}
+	configs = append(configs, b.sidecarWaypointDependencies...)
 
-	// For now, this matches clusterCache's DependentConfigs. If adding anything here, we may need to add them there.
+	// DNS CDS clusters embed endpoint data too; waypoint-service dependencies are EDS-only.
 
 	return configs
 }
@@ -1110,7 +1154,10 @@ func (b *EndpointBuilder) findServiceWaypoint(endpointIndex *model.EndpointIndex
 
 	// Currently we only support routers (gateways) and feature-flag-enabled sidecars.
 	if b.nodeType == model.SidecarProxy {
-		wp = b.push.SidecarServiceWaypoint(b.proxy, b.service)
+		if b.sidecarWaypointInfo == nil {
+			return nil, false
+		}
+		wp = b.sidecarWaypointInfo
 	} else {
 		if b.nodeType != model.Router && !isEastWestGateway(b.proxy) {
 			return nil, false
@@ -1180,6 +1227,60 @@ func (b *EndpointBuilder) weightedWaypointEndpoints(
 	}
 	// Once weighted waypoints are configured, fail closed instead of falling back to direct endpoints.
 	return out, true
+}
+
+func (b *EndpointBuilder) populateSidecarWaypointCacheInfo() {
+	if b.service == nil || b.push == nil {
+		return
+	}
+
+	b.sidecarWaypointCacheable = true
+
+	wpinfo := b.push.SidecarServiceWaypoint(b.proxy, b.service)
+	if wpinfo == nil {
+		// No waypoints for service. Ordinary service dependencies are sufficient.
+		return
+	}
+	b.sidecarWaypointInfo = wpinfo
+	info := b.sidecarWaypointInfo
+
+	addDependency := func(hostname string, port uint32, weight uint32) {
+		if weight == 0 {
+			// A zero-weight waypoint cannot receive traffic so its configuration cannot affect EDS.
+			return
+		}
+		if hostname == "" || port == 0 || b.proxy.SidecarScope == nil {
+			// Without a resolvable identity and scope, changes to this waypoint cannot invalidate
+			// the cache.
+			b.sidecarWaypointCacheable = false
+			return
+		}
+		service := b.proxy.SidecarScope.GetService(host.Name(hostname))
+		if service == nil {
+			// The waypoint service is missing from the sidecar scope, so changes to it cannot
+			// invalidate cached endpoints.
+			b.sidecarWaypointCacheable = false
+			return
+		}
+		b.sidecarWaypointDependencies = append(
+			b.sidecarWaypointDependencies,
+			model.ConfigKey{
+				Kind: kind.ServiceEntry, Name: string(service.Hostname), Namespace: service.Attributes.Namespace,
+			}.HashCode(),
+			model.ConfigKey{
+				Kind: kind.Endpoints, Name: string(service.Hostname), Namespace: service.Attributes.Namespace,
+			}.HashCode(),
+		)
+	}
+
+	if len(info.WeightedWaypoints) > 0 {
+		for _, waypoint := range info.WeightedWaypoints {
+			addDependency(waypoint.Hostname, waypoint.HboneMtlsPort, waypoint.Weight)
+		}
+		// Weighted entries provide the complete dependency set -- do not add the primary waypoint.
+		return
+	}
+	addDependency(info.WaypointHostname, info.Service.GetWaypoint().GetHboneMtlsPort(), 1)
 }
 
 func (b *EndpointBuilder) snapshotEndpointsForPort(endpointIndex *model.EndpointIndex) ([]*model.IstioEndpoint, bool) { //nolint:unparam
