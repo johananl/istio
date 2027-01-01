@@ -30,6 +30,7 @@ import (
 	overridehost "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/override_host/v3"
 	internalupstream "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/internal_upstream/v3"
 	http "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
+	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	xdstype "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/go-cmp/cmp"
 	. "github.com/onsi/gomega"
@@ -48,6 +49,7 @@ import (
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/model/credentials"
 	"istio.io/istio/pilot/pkg/networking/util"
+	"istio.io/istio/pilot/pkg/xds/endpoints"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pilot/test/xdstest"
 	"istio.io/istio/pkg/config"
@@ -6288,8 +6290,17 @@ func TestSidecarWaypointDestinationRulePolicy(t *testing.T) {
 	})
 
 	t.Run("waypoint attached", func(t *testing.T) {
+		directClusters := generateClusters(false)
 		clusters := generateClusters(true)
 		assertClusterState(t, clusters, assertDirectCluster)
+		for _, name := range clusterNames {
+			if !proto.Equal(
+				xdstest.ExtractCluster(name, directClusters),
+				xdstest.ExtractCluster(name, clusters),
+			) {
+				t.Errorf("direct cluster %q changed after waypoint attachment", name)
+			}
+		}
 
 		waypointCluster := xdstest.ExtractCluster(waypointClusterName, clusters)
 		if waypointCluster == nil {
@@ -6307,4 +6318,80 @@ func TestSidecarWaypointDestinationRulePolicy(t *testing.T) {
 			t.Fatalf("unexpected delegation cluster %q", waypointClusterName)
 		}
 	})
+}
+
+// TestDNSClusterCacheDependsOnEndpoints verifies DNS cluster cache entries depend on endpoint updates.
+func TestDNSClusterCacheDependsOnEndpoints(t *testing.T) {
+	const hostname = "backend.default.svc.cluster.local"
+	entry := clusterCache{
+		service: &model.Service{
+			Hostname:   host.Name(hostname),
+			Attributes: model.ServiceAttributes{Namespace: "default"},
+		},
+		endpointBuilder: &endpoints.EndpointBuilder{},
+	}
+	endpointsKey := model.ConfigKey{
+		Kind: kind.Endpoints, Name: hostname, Namespace: "default",
+	}.HashCode()
+	for _, dependency := range entry.DependentConfigs() {
+		if dependency == endpointsKey {
+			return
+		}
+	}
+	t.Fatal("DNS cluster cache must depend on endpoint updates")
+}
+
+// TestSidecarWaypointCDSCaching verifies sidecar CDS cache hits with waypoint routing enabled.
+func TestSidecarWaypointCDSCaching(t *testing.T) {
+	test.SetForTest(t, &features.EnableSidecarWaypointRouting, true)
+	test.SetForTest(t, &features.EnableCDSCaching, true)
+	test.SetForTest(t, &features.EnableUnsafeAssertions, false)
+
+	const hostname = "server.default.svc.cluster.local"
+	service := buildServiceWithPort(hostname, 80, protocol.HTTP, time.Unix(1, 0))
+	service.DefaultAddress = "10.0.0.1"
+	cg := NewConfigGenTest(t, TestOptions{Services: []*model.Service{service}})
+	cg.env.AmbientIndexes = sidecarWaypointAmbientIndex{
+		key: "default/" + hostname,
+		info: model.ServiceWaypointInfo{
+			Service: &workloadapi.Service{
+				Name:      "server",
+				Namespace: "default",
+				Hostname:  hostname,
+			},
+			WaypointHostname: "waypoint.default.svc.cluster.local",
+		},
+	}
+	push := model.NewPushContext()
+	push.InitContext(cg.env, nil, nil)
+	cg.env.SetPushContext(push)
+	proxy := cg.SetupProxy(&model.Proxy{Type: model.SidecarProxy})
+	generator := NewConfigGenerator(model.NewXdsCache())
+	build := func() ([]*discovery.Resource, model.XdsLogDetails) {
+		t.Helper()
+		return generator.BuildClusters(proxy, &model.PushRequest{Push: push, Start: time.Now()})
+	}
+
+	first, _ := build()
+	second, details := build()
+	assert.Equal(t, details.AdditionalInfo, "cached:1/1")
+
+	directName := model.BuildSubsetKey(model.TrafficDirectionOutbound, "", service.Hostname, 80)
+	waypointName := model.BuildSubsetKey(
+		model.TrafficDirectionOutboundWaypoint, "", service.Hostname, 80,
+	)
+	hasCluster := func(resources []*discovery.Resource, name string) bool {
+		for _, resource := range resources {
+			if resource.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCluster(first, directName) {
+		t.Fatalf("direct cluster %q not found", directName)
+	}
+	if !hasCluster(second, waypointName) {
+		t.Fatalf("waypoint cluster %q not found", waypointName)
+	}
 }

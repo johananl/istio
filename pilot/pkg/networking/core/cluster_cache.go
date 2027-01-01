@@ -20,7 +20,6 @@ import (
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 
-	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/networking/util"
 	"istio.io/istio/pilot/pkg/xds/endpoints"
@@ -154,7 +153,7 @@ func (t *clusterCache) Key() any {
 
 func (t *clusterCache) DependentConfigs() []model.ConfigHash {
 	drs := t.destinationRule.GetFrom()
-	configs := make([]model.ConfigHash, 0, len(drs)+1+len(t.envoyFilterKeys))
+	configs := make([]model.ConfigHash, 0, len(drs)+2+len(t.envoyFilterKeys))
 	if t.destinationRule != nil {
 		for _, dr := range drs {
 			configs = append(configs, model.ConfigKey{Kind: kind.DestinationRule, Name: dr.Name, Namespace: dr.Namespace}.HashCode())
@@ -162,25 +161,24 @@ func (t *clusterCache) DependentConfigs() []model.ConfigHash {
 	}
 	if t.service != nil {
 		configs = append(configs, model.ConfigKey{Kind: kind.ServiceEntry, Name: string(t.service.Hostname), Namespace: t.service.Attributes.Namespace}.HashCode())
+		if t.endpointBuilder != nil {
+			// DNS CDS clusters embed service endpoints in their load assignment.
+			configs = append(configs, model.ConfigKey{
+				Kind:      kind.Endpoints,
+				Name:      string(t.service.Hostname),
+				Namespace: t.service.Attributes.Namespace,
+			}.HashCode())
+		}
 	}
 	for _, efKey := range t.envoyFilterKeys {
 		ns, name, _ := strings.Cut(efKey, "/")
 		configs = append(configs, model.ConfigKey{Kind: kind.EnvoyFilter, Name: name, Namespace: ns}.HashCode())
 	}
 
-	// For now, this matches EndpointBuilder's DependentConfigs. No need to duplicate them.
-
 	return configs
 }
 
 func (t *clusterCache) Cacheable() bool {
-	// Waypoint selection is not represented in the cache key or dependencies.
-	// TODO: Include waypoint selection and binding dependencies to safely cache CDS for sidecars
-	// while sidecar waypoint routing is enabled.
-	if t.proxyType == model.SidecarProxy && features.EnableSidecarWaypointRouting {
-		return false
-	}
-
 	return true
 }
 
